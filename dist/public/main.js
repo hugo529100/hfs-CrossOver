@@ -379,12 +379,7 @@
     onEvent('fileMenu', ({ entry, menu }) => {
         const data = store.data
         if (!data?.isAdmin || data.role !== 'master' || !entry) return
-        const items = [{
-            id: 'crossover-send',
-            icon: 'upload',
-            label: 'Send to server…',
-            onClick() { openSendDialog(entry) },
-        }]
+        const items = []
         if (mountPeerForUri(entry.uri)) {
             const nativeRename = Array.isArray(menu) ? menu.findIndex(item => item?.id === 'rename') : -1
             if (nativeRename >= 0) menu.splice(nativeRename, 1)

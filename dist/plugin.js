@@ -22,7 +22,7 @@ const protocol = require('./public/lib/protocol')
 const engine = require('./public/lib/transfer')
 
 const PLUGIN_ID = 'CrossOver'
-const PLUGIN_VERSION = 4.7
+const PLUGIN_VERSION = 4.8
 const API_PREFIX = '/~/api/'
 const PEER_PREFIX = '/~/crossover/peer/'
 const GO_PREFIX = '/~/crossover/go/'
@@ -43,13 +43,14 @@ const DEFAULT_DISCOVERY_PORT = 39271
 const MULTICAST_ADDRESS = '239.255.77.77'
 
 exports.description = "Cross-server file management for HFS 3: private-LAN auto-pairing, native peer folders, clipboard cut/copy/paste via Clipboard-Sync, and staged transfers published by SafeMove."
-exports.version = 4.7
+exports.version = 4.8
 exports.apiRequired = 13.73
 exports.versionRequired = "3.4.2"
 exports.repo = "hugo529100/hfs-CrossOver"
 exports.frontend_js = "main.js"
 exports.frontend_css = "style.css"
 exports.changelog = [
+    { "version": 4.8, "message": "Removed the redundant Send to server menu action. Cross-server transfers now start only from the native cut/copy/paste clipboard, while peer-mount files keep Rename on server and Edit comment on server." },
     { "version": 4.7, "message": "Fixed transfers failing with 'cannot stat remote file' for names containing a literal percent sign, # or other URL-reserved characters. Remote paths are now resolved through an encoded VFS path fallback, and stat errors include the exact remote path and reason." },
     { "version": 4.6, "message": "Shortened the English description while keeping Clipboard-Sync and SafeMove visible." },
     { "version": 4.5, "message": "Mentioned Clipboard-Sync and SafeMove explicitly in the English plugin description." },
