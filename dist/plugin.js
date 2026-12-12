@@ -22,7 +22,7 @@ const protocol = require('./public/lib/protocol')
 const engine = require('./public/lib/transfer')
 
 const PLUGIN_ID = 'CrossOver'
-const PLUGIN_VERSION = 4.6
+const PLUGIN_VERSION = 4.7
 const API_PREFIX = '/~/api/'
 const PEER_PREFIX = '/~/crossover/peer/'
 const GO_PREFIX = '/~/crossover/go/'
@@ -43,13 +43,14 @@ const DEFAULT_DISCOVERY_PORT = 39271
 const MULTICAST_ADDRESS = '239.255.77.77'
 
 exports.description = "Cross-server file management for HFS 3: private-LAN auto-pairing, native peer folders, clipboard cut/copy/paste via Clipboard-Sync, and staged transfers published by SafeMove."
-exports.version = 4.6
+exports.version = 4.7
 exports.apiRequired = 13.73
 exports.versionRequired = "3.4.2"
 exports.repo = "hugo529100/hfs-CrossOver"
 exports.frontend_js = "main.js"
 exports.frontend_css = "style.css"
 exports.changelog = [
+    { "version": 4.7, "message": "Fixed transfers failing with 'cannot stat remote file' for names containing a literal percent sign, # or other URL-reserved characters. Remote paths are now resolved through an encoded VFS path fallback, and stat errors include the exact remote path and reason." },
     { "version": 4.6, "message": "Shortened the English description while keeping Clipboard-Sync and SafeMove visible." },
     { "version": 4.5, "message": "Mentioned Clipboard-Sync and SafeMove explicitly in the English plugin description." },
     { "version": 4.4, "message": "Replaced the one-line Chinese description with a brief all-English introduction covering LAN pairing, native peer folders, clipboard cut/copy/paste, and staged SafeMove transfers." },
@@ -1805,9 +1806,30 @@ exports.init = async function init(api) {
     // File-system helpers backed by the HFS VFS
     // ---------------------------------------------------------------------
 
+    function encodeRemotePath(uri) {
+        return '/' + String(uri || '').split('/').filter(Boolean).map(segment => {
+            try {
+                const decoded = decodeURIComponent(segment)
+                return pathEncode(decoded)
+            }
+            catch {
+                // A literal '%' in a decoded name is not a valid escape.
+                return pathEncode(segment)
+            }
+        }).join('/')
+    }
+
     async function resolveNode(uri, account, { allowMissing = false, includeHidden = true } = {}) {
         const ctx = fakeCtx(account)
-        return urlToNode(uri, ctx, undefined, { allowMissing, includeHidden })
+        let node = await urlToNode(uri, ctx, undefined, { allowMissing, includeHidden }).catch(() => undefined)
+        if (node)
+            return node
+        // Peer paths are stored as decoded names. HFS expects URI-encoded VFS
+        // paths, so names such as "55%.pct" or "a#b" need one encoding pass.
+        const encoded = encodeRemotePath(uri)
+        if (encoded && encoded !== uri)
+            node = await urlToNode(encoded, ctx, undefined, { allowMissing, includeHidden }).catch(() => undefined)
+        return node
     }
 
     function nodeUri(node) {
@@ -2686,7 +2708,10 @@ exports.init = async function init(api) {
 
     async function remoteStat(peer, remotePath, user) {
         const response = await peerJson(peer, API_PREFIX + '_crossover_stat', { body: { path: remotePath }, user })
-        if (!response?.ok) throw new Error(response?.error || 'cannot stat remote file')
+        if (!response?.ok) {
+            const detail = response?.error || response?.reason
+            throw new Error('cannot stat remote file: ' + remotePath + (detail ? ' (' + detail + ')' : ''))
+        }
         return response
     }
 
