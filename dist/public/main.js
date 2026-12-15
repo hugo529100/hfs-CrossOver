@@ -26,6 +26,7 @@
         suppressRemoteUntil: 0,
         remoteRetryTimer: 0,
         cancelledClipIds: new Map(),
+        conflictPrompt: null,
     }
 
     function emit() {
@@ -160,7 +161,8 @@
             else jobs.unshift(payload.job)
             data.jobs = jobs.slice(0, 100)
             applyRemoteClip(data)
-            if (payload.job.status === 'failed' && payload.job.error)
+            if (payload.job.status === 'failed' && payload.job.error
+                && (!payload.job.endedAt || Date.now() - payload.job.endedAt < 15_000))
                 toast('Cross-server transfer failed: ' + payload.job.error, 'error')
             if (payload.job.status === 'done' && payload.job.direction === 'pull')
                 setTimeout(() => { try { HFS.reloadList() } catch {} }, 120)
@@ -490,16 +492,19 @@
             store.localClipSignature = ''
             emit()
             setTimeout(() => { store.suppressPublish = false }, 1200)
-            const request = targetMount
-                ? customRestCall('crossover_moveMounted', { paths, to: params.to, kind })
-                : customRestCall('crossover_pullMounted', { paths, to: params.to, kind })
-            request.then(result => {
+            const endpoint = targetMount ? 'crossover_moveMounted' : 'crossover_pullMounted'
+            const attempt = extra => customRestCall(endpoint, { paths, to: params.to, kind, ...extra }).then(result => {
+                if (result?.reason === 'conflict' && result.conflicts?.length) {
+                    askConflict(result.conflicts, choice => attempt(choice))
+                    return
+                }
                 if (!result?.ok)
                     toast(result?.error || 'Cross-server operation failed', 'error')
                 else
                     toast((isCut ? 'Move' : 'Copy') + ' started: ' + count + ' item(s)', 'info')
                 void refresh()
             }).catch(error => toast(String(error?.message || error), 'error'))
+            attempt({})
             return
         }
         if (targetMount && !from.some(entry => isRemoteUri(entry?.uri))) {
@@ -548,7 +553,11 @@
         store.localClipSignature = ''
         emit()
         setTimeout(() => { store.suppressPublish = false }, 1200)
-        customRestCall('crossover_pasteRemote', { to: params.to, clipId: parsed.clipId }).then(result => {
+        const attemptPaste = extra => customRestCall('crossover_pasteRemote', { to: params.to, clipId: parsed.clipId, ...extra }).then(result => {
+            if (result?.reason === 'conflict' && result.conflicts?.length) {
+                askConflict(result.conflicts, choice => attemptPaste(choice))
+                return
+            }
             if (!result?.ok) {
                 store.pasteInFlightClipId = ''
                 toast(result?.error || 'Cross-server paste failed', 'error')
@@ -561,6 +570,7 @@
             toast(String(error?.message || error), 'error')
             schedule(300)
         })
+        attemptPaste({})
     }, true)
 
     // ------------------------------------------------------------------
@@ -568,9 +578,48 @@
     // ------------------------------------------------------------------
 
     function openDialog(Content, title = 'CrossOver') {
-        return dialogLib.newDialog({ title, icon: '🖥️', className: 'cxo-dialog-wrap', Content })
+        return dialogLib.newDialog({ title, icon: 'comment', className: 'cxo-dialog-wrap', Content })
     }
 
+    function askConflict(conflicts, onChoose) {
+        store.conflictPrompt = { conflicts, onChoose }
+        emit()
+    }
+
+    function ConflictHeaderPrompt({ prompt }) {
+        const [conflict, setConflict] = useState('overwrite')
+        const [innerConflict, setInnerConflict] = useState('')
+        const [acceptAll, setAcceptAll] = useState(true)
+        const names = (prompt.conflicts || []).slice(0, 8).map(item => item.name || item).join(', ')
+        const more = (prompt.conflicts || []).length > 8 ? ' +' + (prompt.conflicts.length - 8) + ' more' : ''
+        const finish = choice => {
+            const current = store.conflictPrompt
+            store.conflictPrompt = null
+            emit()
+            if (choice && current?.onChoose) current.onChoose(choice)
+        }
+        return h('div', { className: 'sm-row sm-conflict-row', key: 'conflict-prompt' },
+            h('span', { className: 'sm-name', title: names }, 'Destination exists: ' + names + more),
+            h('span', { className: 'sm-options' }, [
+                h('select', { className: 'sm-select', value: conflict, onChange: event => setConflict(event.target.value) }, [
+                h('option', { value: 'overwrite' }, 'Overwrite'),
+                h('option', { value: 'rename' }, 'Rename'),
+                h('option', { value: 'skip' }, 'Skip'),
+                ]),
+                h('select', { className: 'sm-select sm-select-inner', value: innerConflict, onChange: event => setInnerConflict(event.target.value) }, [
+                h('option', { value: '' }, 'Inner: Same'),
+                h('option', { value: 'overwrite' }, 'Inner: Overwrite'),
+                h('option', { value: 'rename' }, 'Inner: Rename'),
+                h('option', { value: 'skip' }, 'Inner: Skip'),
+                ]),
+                h('label', { className: 'sm-all' },
+                h('input', { type: 'checkbox', checked: acceptAll, onChange: event => setAcceptAll(event.target.checked) }),
+                'Accept to all'),
+                h('button', { type: 'button', className: 'sm-btn', onClick: () => finish(null) }, 'Cancel'),
+                h('button', { type: 'button', className: 'sm-btn sm-stop', onClick: () => finish({ conflict, innerConflict, acceptAll }) }, 'Continue'),
+            ]),
+        )
+    }
     function openSendDialog(entry, peerId) {
         openDialog(() => h(SendDialog, { entry, peerId }), 'Send to server')
     }
@@ -995,6 +1044,7 @@
     function HeaderProgress() {
         const storeData = useCrossOver()
         const [now, setNow] = useState(Date.now())
+        const [acceptAll, setAcceptAll] = useState(false)
         useEffect(() => {
             const timer = setInterval(() => setNow(Date.now()), 1000)
             return () => clearInterval(timer)
@@ -1007,9 +1057,12 @@
                 return true
             return job.status === 'failed' && job.endedAt && now - job.endedAt < 8000
         })
-        if (!visible.length) return null
+        const prompt = storeData.conflictPrompt
+        if (!visible.length && !prompt) return null
 
-        return h('div', { className: 'sm-panel cxo-header-panel', id: 'crossover-transfer-panel' }, visible.map(job => {
+        return h('div', { className: 'sm-panel cxo-header-panel', id: 'crossover-transfer-panel' }, [
+            prompt ? h(ConflictHeaderPrompt, { key: 'conflict-prompt', prompt }) : null,
+            ...visible.map(job => {
             const pct = job.bytes ? Math.min(100, Math.round((job.bytesDone || 0) / job.bytes * 100)) : (job.status === 'done' ? 100 : 0)
             const active = ['queued', 'running', 'finalizing', 'paused'].includes(job.status)
             return h('div', { className: 'sm-row sm-' + job.status, key: job.id, title: (job.current || '') + ' | ' + (job.peerName || '') },
@@ -1022,6 +1075,64 @@
                 h('span', { className: 'sm-bar' }, h('span', { className: 'sm-fill', style: { width: pct + '%' } })),
                 h('span', { className: 'sm-pct' }, pct + '%'),
                 h('span', { className: 'sm-speed' }, fmtSpeed(job.speed)),
+                h('span', { className: 'sm-options' }, [
+                active && !job.mirror ? h('select', {
+                    className: 'sm-select',
+                    title: 'When destination exists',
+                    value: job.conflict || storeData.data?.config?.conflict || 'overwrite',
+                    onChange: event => {
+                        const value = event.target.value
+                        void customRestCall('crossover_jobAction', {
+                            id: job.id,
+                            action: 'conflict',
+                            conflict: value,
+                            acceptAll,
+                        }).then(() => refresh())
+                    },
+                }, [
+                    h('option', { value: 'overwrite', key: 'overwrite' }, 'Overwrite'),
+                    h('option', { value: 'rename', key: 'rename' }, 'Rename'),
+                    h('option', { value: 'skip', key: 'skip' }, 'Skip'),
+                ]) : null,
+                active && !job.mirror ? h('select', {
+                    className: 'sm-select sm-select-inner',
+                    title: 'Conflicting existing files inside folders',
+                    value: job.innerConflict || '',
+                    onChange: event => {
+                        void customRestCall('crossover_jobAction', {
+                            id: job.id,
+                            action: 'conflict',
+                            conflict: job.conflict || storeData.data?.config?.conflict || 'overwrite',
+                            innerConflict: event.target.value,
+                            acceptAll,
+                        }).then(() => refresh())
+                    },
+                }, [
+                    h('option', { value: '', key: 'same' }, 'Inner: Same'),
+                    h('option', { value: 'overwrite', key: 'inner-overwrite' }, 'Inner: Overwrite'),
+                    h('option', { value: 'rename', key: 'inner-rename' }, 'Inner: Rename'),
+                    h('option', { value: 'skip', key: 'inner-skip' }, 'Inner: Skip'),
+                ]) : null,
+                active && !job.mirror ? h('label', { className: 'sm-all', title: 'Apply this conflict choice to all active jobs' },
+                    h('input', {
+                        type: 'checkbox',
+                        checked: acceptAll,
+                        onChange: event => {
+                            const checked = event.target.checked
+                            setAcceptAll(checked)
+                            if (checked) {
+                                void customRestCall('crossover_jobAction', {
+                                    id: job.id,
+                                    action: 'conflict',
+                                    conflict: job.conflict || storeData.data?.config?.conflict || 'overwrite',
+                                    innerConflict: job.innerConflict || '',
+                                    acceptAll: true,
+                                }).then(() => refresh())
+                            }
+                        },
+                    }),
+                    'Accept to all',
+                ) : null,
                 active ? h('button', {
                     type: 'button',
                     className: 'sm-btn sm-stop',
@@ -1029,8 +1140,9 @@
                         void customRestCall('crossover_jobAction', { id: job.id, action: 'abort' }).then(() => refresh())
                     },
                 }, 'Abort') : null,
+                ]),
             )
-        }))
+        })])
     }
 
     HFS.onEvent('afterFolderStats', () => h(HeaderProgress))

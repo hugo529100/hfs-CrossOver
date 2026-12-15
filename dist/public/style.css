@@ -1017,6 +1017,44 @@
 #crossover-transfer-panel .sm-aborted .sm-fill,
 #crossover-transfer-panel .sm-paused .sm-fill { background: #d29b4b; opacity: .5; }
 
+#crossover-transfer-panel .sm-select {
+    font: inherit;
+    font-size: 78%;
+    line-height: 1.35;
+    border: 1px solid rgba(127, 127, 127, .45);
+    border-radius: 3px;
+    background: transparent;
+    color: inherit;
+    max-width: 7.5em;
+}
+
+#crossover-transfer-panel .sm-options {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    margin-left: auto;
+    flex: 0 0 auto;
+}
+
+#crossover-transfer-panel .sm-select-inner { max-width: 9.5em; }
+#crossover-transfer-panel .sm-conflict-row {
+    background: rgba(210, 155, 75, .12);
+    border-left: 2px solid #d29b4b;
+    opacity: 1;
+}
+
+#crossover-transfer-panel .sm-all {
+    display: inline-flex;
+    align-items: center;
+    gap: .25em;
+    font-size: 75%;
+    opacity: .85;
+    white-space: nowrap;
+    cursor: pointer;
+}
+
+#crossover-transfer-panel .sm-all input { margin: 0; }
+
 @media (max-width: 600px) {
     #crossover-transfer-panel .sm-name { flex-basis: 34%; }
     #crossover-transfer-panel .sm-speed { display: none; }

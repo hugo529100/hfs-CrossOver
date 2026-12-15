@@ -31,6 +31,9 @@
         form: null,
         settings: null,
         settingsRevision: 0,
+        identityBusy: false,
+        identityMessage: '',
+        identityError: '',
         panel: null,
         tab: null,
         tabsRoot: null,
@@ -387,12 +390,26 @@
         return `<span class="cxo-admin-badge ${peer.role === 'slave' ? 'is-slave' : 'is-master'}">${peer.role === 'slave' ? 'Slave' : 'Master'}</span>`
     }
 
+    function renderIdentitySection(data) {
+        return `<section class="cxo-admin-settings-group">
+            <h4>Server identity</h4>
+            <div class="cxo-admin-notice">
+                <strong>Server ID</strong>
+                <div style="margin-top:4px;font-family:monospace;word-break:break-all;">${esc(data?.server?.id || '')}</div>
+            </div>
+            <p class="cxo-admin-muted">Regenerating creates and applies a new server ID immediately. It is independent of Settings and does <strong>not</strong> require Save settings. Existing peer pairings, jobs, and remote clipboards are cleared, so both sides must pair again.</p>
+            ${state.identityMessage ? `<div class="cxo-admin-notice">${esc(state.identityMessage)}</div>` : ''}
+            ${state.identityError ? `<div class="cxo-admin-error">${esc(state.identityError)}</div>` : ''}
+            <button type="button" class="cxo-admin-btn cxo-admin-btn-danger" data-cxo-act="regenerateIdentity" ${state.identityBusy ? 'disabled' : ''}>${state.identityBusy ? 'Regenerating…' : 'Regenerate server identity'}</button>
+        </section>`
+    }
+
     function renderServers(data) {
         if (data.role === 'slave') {
             return `<div class="cxo-admin-notice">
                 <strong>This server is a slave.</strong>
                 <p>Slave servers never list or open other servers. A master can still pair with this server and send files to it.</p>
-            </div>`
+            </div>` + renderIdentitySection(data)
         }
         const peers = data.peers || []
         const duplicate = data.discovery?.duplicateIdentity
@@ -424,7 +441,7 @@
             ${duplicate ? `<div class="cxo-admin-notice cxo-admin-notice-error">
                 <strong>Duplicate server identity detected at ${esc(duplicate.host)}.</strong>
                 <p>That server copied this server's <code>plugins/CrossOver/storage/identity.json</code>. Two servers with the same id ignore each other, so they can never pair.</p>
-                <p>On <strong>${esc(duplicate.host)}</strong>, delete <code>plugins/CrossOver/storage/identity.json</code> and reload CrossOver, or use <strong>Settings → Regenerate server identity</strong> there. Then pair again.</p>
+                <p>On <strong>${esc(duplicate.host)}</strong>, delete <code>plugins/CrossOver/storage/identity.json</code> and reload CrossOver, or use <strong>Servers → Regenerate server identity</strong> there. Then pair again.</p>
             </div>` : ''}
             ${unpaired ? `<div class="cxo-admin-notice">
                 <strong>${unpaired} discovered server(s) are not paired yet.</strong>
@@ -438,7 +455,8 @@
             <div class="cxo-admin-hint">
                 Master servers see peer masters and their own slaves. Clicking Open uses a one-time username-mapped SSO ticket.
                 Servers on the same private LAN pair automatically. Use Pair only if a server stays unpaired.
-            </div>`
+            </div>
+            ${renderIdentitySection(data)}`
     }
 
     function renderForm(data) {
@@ -471,10 +489,8 @@
 
     const SETTING_GROUPS = [
         { title: 'Server', keys: ['role', 'serverName', 'serviceAccount', 'visibleTo'] },
-        { title: 'LAN discovery', keys: ['discoveryPort', 'scanPorts', 'scanInterval', 'scanSubnet', 'extraHosts'] },
-        { title: 'Connectivity', keys: ['publicUrl', 'insecureTLS'] },
-        { title: 'Clipboard', keys: ['clipboardTtl', 'clipboardMaxItems'] },
-        { title: 'Transfers / SafeMove', keys: ['stagingPath', 'safeMoveTimeout', 'verifyMode', 'speedLimit', 'maxTransfers', 'conflict', 'maxFolderEntries', 'partSuffix'] },
+        { title: 'LAN discovery', keys: ['discoveryPort', 'scanPorts', 'scanInterval', 'extraHosts'] },
+        { title: 'Transfers', keys: ['verifyMode'] },
         { title: 'Advanced', keys: ['debug'] },
     ]
 
@@ -553,13 +569,12 @@
                 </ol>
                 <div class="cxo-admin-muted">Servers on the same private LAN pair automatically. No cluster key is needed.</div>
             </div>
+
             <div class="cxo-admin-toolbar">
                 <button type="button" class="cxo-admin-btn cxo-admin-btn-primary" data-cxo-act="saveSettings" ${settings.busy ? 'disabled' : ''}>${settings.busy ? 'Saving…' : 'Save settings'}</button>
                 <button type="button" class="cxo-admin-btn" data-cxo-act="reloadSettings" ${settings.busy ? 'disabled' : ''}>Reload</button>
-                <button type="button" class="cxo-admin-btn cxo-admin-btn-danger" data-cxo-act="regenerateIdentity" ${settings.busy ? 'disabled' : ''}>Regenerate server identity</button>
                 <span class="cxo-admin-muted">These are the same settings as the native plugin Options dialog.</span>
             </div>
-            ${settings.identityMessage ? `<div class="cxo-admin-notice">${esc(settings.identityMessage)}</div>` : ''}
             ${settings.error ? `<div class="cxo-admin-error">${esc(settings.error)}</div>` : ''}
             ${groups}
             <div class="cxo-admin-hint">Changing Role or discovery settings takes effect immediately. A slave never lists or opens peers.</div>
@@ -595,32 +610,31 @@
     }
 
     async function regenerateIdentity() {
-        if (!window.confirm('Regenerate this server identity? Existing peer pairings will stop matching until both sides pair again. Reload CrossOver afterwards.'))
+        if (!window.confirm('Regenerate this server identity? Existing peer pairings and jobs will be cleared and both sides must pair again.'))
             return
-        const settings = state.settings
-        if (!settings) return
-        settings.busy = true
-        state.settingsRevision++
+        if (state.identityBusy) return
+        state.identityBusy = true
+        state.identityError = ''
+        state.identityMessage = ''
         render()
         try {
             const result = await rest('_crossover_regenerateIdentity', {})
             if (!result?.ok)
                 throw new Error(result?.error || result?.reason || 'Could not regenerate identity')
-            settings.busy = false
-            settings.identityMessage = result.message || 'Identity regenerated. Disable and re-enable CrossOver (or restart HFS) to apply the new identity.'
-            state.settingsRevision++
-            toast('Server identity regenerated — reload CrossOver to apply', 'success')
+            state.identityBusy = false
+            state.identityMessage = result.message || ('New server identity is active: ' + (result.newId || ''))
+            if (result.newId && state.data?.server)
+                state.data.server.id = result.newId
+            toast('New server ID: ' + (result.newId || 'unknown'), 'success')
             render()
+            void refresh()
         }
         catch (error) {
-            settings.busy = false
-            settings.error = String(error?.message || error)
-            state.settingsRevision++
+            state.identityBusy = false
+            state.identityError = String(error?.message || error)
             render()
         }
     }
-
-    // ------------------------------------------------------------------
     // Interaction
     // ------------------------------------------------------------------
 
