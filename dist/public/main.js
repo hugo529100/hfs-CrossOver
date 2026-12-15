@@ -207,6 +207,17 @@
             && (raw === peer.mountPath || raw.startsWith(peer.mountPath)))
     }
 
+    // local destination folder -> path on the peer (e.g. /mount/Sub/ -> /Sub/)
+    function remoteDirForMount(uri, peer) {
+        const to = safeDecode(String(uri || '/')).replace(/\/+$/, '/')
+        const mount = safeDecode(String(peer?.mountPath || '/'))
+        const base = mount.endsWith('/') ? mount.slice(0, -1) : mount
+        let rest = to.startsWith(base) ? to.slice(base.length) : ''
+        if (!rest.startsWith('/')) rest = '/' + rest
+        if (!rest.endsWith('/')) rest += '/'
+        return rest
+    }
+
     function remoteClipUri(peerId, clipId, remotePath, isFolder) {
         const parts = String(remotePath || '').split('/').filter(Boolean).map(encodeURIComponent)
         return REMOTE_PREFIX + encodeURIComponent(peerId) + '/' + encodeURIComponent(clipId) + '/'
@@ -462,6 +473,7 @@
         const from = params?.from
         if (!params?.to || !Array.isArray(from) || !from.length) return
         const mounted = from.filter(entry => mountPeerForUri(entry?.uri))
+        const targetMount = mountPeerForUri(params.to)
         if (mounted.length) {
             event.preventDefault()
             if (mounted.length !== from.length) {
@@ -472,7 +484,6 @@
             const count = mounted.length
             const isCut = !state.clip?.__copy
             const kind = isCut ? 'cut' : 'copy'
-            const targetMount = mountPeerForUri(params.to)
             store.suppressPublish = true
             try { from.length = 0 } catch {}
             try { state.clip = [] } catch {}
@@ -487,6 +498,38 @@
                     toast(result?.error || 'Cross-server operation failed', 'error')
                 else
                     toast((isCut ? 'Move' : 'Copy') + ' started: ' + count + ' item(s)', 'info')
+                void refresh()
+            }).catch(error => toast(String(error?.message || error), 'error'))
+            return
+        }
+        if (targetMount && !from.some(entry => isRemoteUri(entry?.uri))) {
+            // Local items pasted into a peer mount must be pushed to the peer.
+            // Writing them into the local mirror would make mount sync delete them.
+            event.preventDefault()
+            const local = from.filter(entry => entry?.uri && !isRemoteUri(entry.uri))
+            if (local.length !== from.length) {
+                toast('Cannot paste remote items into a peer mount; paste into a local folder first', 'warning')
+                return
+            }
+            const kind = state.clip?.__copy ? 'copy' : 'cut'
+            const remoteDir = remoteDirForMount(params.to, targetMount)
+            store.suppressPublish = true
+            try { from.length = 0 } catch {}
+            try { state.clip = [] } catch {}
+            store.localClipSignature = ''
+            emit()
+            setTimeout(() => { store.suppressPublish = false }, 1200)
+            Promise.all(local.map(entry => customRestCall('crossover_push', {
+                peerId: targetMount.id,
+                uri: entry.uri,
+                destPath: remoteDir,
+                kind,
+            }))).then(results => {
+                const failed = results.find(result => !result?.ok)
+                if (failed)
+                    toast(failed.error || 'Cross-server transfer failed', 'error')
+                else
+                    toast((kind === 'cut' ? 'Move' : 'Copy') + ' started: ' + local.length + ' item(s)', 'info')
                 void refresh()
             }).catch(error => toast(String(error?.message || error), 'error'))
             return

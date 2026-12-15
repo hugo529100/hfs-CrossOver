@@ -413,7 +413,7 @@
                 <td class="cxo-admin-actions">
                     ${canOpen ? `<button type="button" class="cxo-admin-btn cxo-admin-btn-small" data-cxo-act="open" data-cxo-id="${esc(peer.id)}">Open</button>` : ''}
                     ${!peer.paired ? `<button type="button" class="cxo-admin-btn cxo-admin-btn-small cxo-admin-btn-primary" data-cxo-act="pair" data-cxo-id="${esc(peer.id)}">Pair</button>` : ''}
-                    ${peer.paired ? `<button type="button" class="cxo-admin-btn cxo-admin-btn-small cxo-admin-btn-danger" data-cxo-act="unpair" data-cxo-id="${esc(peer.id)}">Unpair</button>` : ''}
+                    ${peer.paired ? `<button type="button" class="cxo-admin-btn cxo-admin-btn-small cxo-admin-btn-danger" data-cxo-act="unpair" data-cxo-id="${esc(peer.id)}">${peer.online ? 'Unpair' : 'Forget'}</button>` : ''}
                 </td>
             </tr>`
         }).join('')

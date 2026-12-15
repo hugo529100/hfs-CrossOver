@@ -22,7 +22,7 @@ const protocol = require('./public/lib/protocol')
 const engine = require('./public/lib/transfer')
 
 const PLUGIN_ID = 'CrossOver'
-const PLUGIN_VERSION = 4.8
+const PLUGIN_VERSION = 5.4
 const API_PREFIX = '/~/api/'
 const PEER_PREFIX = '/~/crossover/peer/'
 const GO_PREFIX = '/~/crossover/go/'
@@ -43,13 +43,18 @@ const DEFAULT_DISCOVERY_PORT = 39271
 const MULTICAST_ADDRESS = '239.255.77.77'
 
 exports.description = "Cross-server file management for HFS 3: private-LAN auto-pairing, native peer folders, clipboard cut/copy/paste via Clipboard-Sync, and staged transfers published by SafeMove."
-exports.version = 4.8
+exports.version = 5.4
 exports.apiRequired = 13.73
 exports.versionRequired = "3.4.2"
 exports.repo = "hugo529100/hfs-CrossOver"
 exports.frontend_js = "main.js"
 exports.frontend_css = "style.css"
 exports.changelog = [
+    { "version": 5.4, "message": "Fixed two-hop cut/copy losing files. Pasting a remote clipboard into a peer mount (for example A -> 127/DataBase -> 224) no longer stages into the local mirror; CrossOver relays through a temporary local staging directory, publishes on the final peer, and deletes the source only after that final publish succeeds." },
+    { "version": 5.3, "message": "Offline peers are no longer mounted in the frontend root: only online paired peers get a native peer folder, so stale CrossOver SafeMove A/B and other offline entries disappear after the next presence check. Stale unpaired gossip peers are pruned after 2 minutes, and an offline paired peer remains in admin with a Forget action." },
+    { "version": 5.2, "message": "Fixed cross-server folder copies: a staged folder is published by moving it into place when HFS/SafeMove cannot copy it, so transfers no longer fail and the folder no longer disappears. Pasting local items into a peer mount now starts a push to that server instead of writing into the local mirror." },
+    { "version": 5.1, "message": "Bumped the plugin version to 5.1." },
+    { "version": 5.0, "message": "Peer presence is based on successful direct contact, not gossip timestamps, so a dead server stops showing Online; stale unpaired gossip entries are hidden and pruned after 10 minutes. Paired peers accept a new LAN endpoint from direct discovery and HTTP scans, gossip candidates are verified with a signed request, and scans automatically include known peer ports (for example 8080) so a peer that changes IP across APs can be found again. Offline paired peers show a Forget action." },
     { "version": 4.8, "message": "Removed the redundant Send to server menu action. Cross-server transfers now start only from the native cut/copy/paste clipboard, while peer-mount files keep Rename on server and Edit comment on server." },
     { "version": 4.7, "message": "Fixed transfers failing with 'cannot stat remote file' for names containing a literal percent sign, # or other URL-reserved characters. Remote paths are now resolved through an encoded VFS path fallback, and stat errors include the exact remote path and reason." },
     { "version": 4.6, "message": "Shortened the English description while keeping Clipboard-Sync and SafeMove visible." },
@@ -436,7 +441,7 @@ exports.init = async function init(api) {
         httpsReady: false,
         lastError: '',
     }
-    const unsuitableInterface = /^(lo\d*|loopback.*|docker.*|bridge.*|br-.*|veth.*|virbr.*|vbox.*|vmnet.*|vnic.*|utun\d*|tun\d*|tap\d*|wg\d*|tailscale.*|zt.*|awdl.*|llw.*|anpi.*)$|vpn|virtual|hyper-v|wsl|hamachi|zerotier/i
+    const unsuitableInterface = /^(lo\d*|loopback.*|docker.*|bridge.*|br-.*|veth.*|virbr.*|vbox.*|vmnet.*|vnic.*|utun\d*|tun\d*|tap\d*|wg\d*|tailscale.*|zt.*|awdl.*|llw.*|anpi.*|rmnet.*|ccmni.*|pdp\d*|seth.*|dummy\d*|p2p\d*|clat\d*|sit\d*|ip6tnl\d*|gre\d*|ifb\d*)$|vpn|virtual|hyper-v|wsl|hamachi|zerotier/i
 
     function localAddresses() {
         const result = []
@@ -559,7 +564,7 @@ exports.init = async function init(api) {
             }
             const wanted = new Map()
             const reserved = root.children.filter(child => !child.__crossoverPeerId && child.name !== MOUNT_NAME).map(child => child.name)
-            const mountable = role() === 'slave' ? [] : [...peers.values()].filter(peer => peer?.secret)
+            const mountable = role() === 'slave' ? [] : [...peers.values()].filter(peer => peer?.secret && peerOnline(peer))
             for (const peer of mountable) {
                 const alias = mountAliasFor(peer, reserved)
                 wanted.set(peer.id, alias)
@@ -708,7 +713,11 @@ exports.init = async function init(api) {
         return ''
     }
     function peerOnline(peer) {
-        const age = now() - (peer?.lastSeen || 0)
+        const lastContact = Number(peer?.lastContact || 0)
+        // For a paired peer only a successful direct contact counts. Gossip
+        // refreshes lastSeen but must not keep a dead server "online".
+        const lastSeen = (peer?.source === 'gossip' || peer?.pairedAt) ? 0 : Number(peer?.lastSeen || 0)
+        const age = now() - (lastContact || lastSeen || 0)
         const interval = Math.max(90_000, Number(api.getConfig('scanInterval') || 60) * 2000)
         return age <= interval
     }
@@ -739,6 +748,14 @@ exports.init = async function init(api) {
     }
     function prunePeers() {
         let changed = false
+        for (const peer of [...peers.values()]) {
+            if (peer.secret || peer.source !== 'gossip') continue
+            const age = now() - (Number(peer.lastContact) || Number(peer.discoveredAt) || 0)
+            if (age > 2 * 60_000) {
+                peers.delete(peer.id)
+                changed = true
+            }
+        }
         const endpoints = new Map()
         for (const peer of [...peers.values()]) {
             if (isSelfPeer(peer)) {
@@ -783,7 +800,9 @@ exports.init = async function init(api) {
     function visiblePeers() {
         if (role() === 'slave') return []
         prunePeers()
-        return [...peers.values()].map(publicPeer)
+        return [...peers.values()]
+            .filter(peer => !(peer.source === 'gossip' && !peer.secret && !peerOnline(peer)))
+            .map(publicPeer)
     }
     function publicPeerList() {
         return visiblePeers()
@@ -816,19 +835,35 @@ exports.init = async function init(api) {
                 source,
                 discoveredAt: lastSeen,
                 lastSeen,
+                lastContact: source === 'gossip' ? 0 : lastSeen,
             }
             peers.set(peer.id, peer)
         }
         else {
-            // A paired/manual peer keeps its trusted endpoint. Discovery only
-            // fills missing data, otherwise a spoofed beacon could move it.
-            if (!peer.secret && source !== 'gossip') {
+            const direct = source !== 'gossip'
+            // A paired peer may move to a new LAN address or port after changing APs, and
+            // phones often move from :80 to :8080. Direct LAN/scan observations are
+            // authoritative for the endpoint; gossip never moves a paired peer.
+            if (!peer.secret || direct) {
                 peer.name = text(info.name, 80) || peer.name
                 peer.role = info.role === 'slave' ? 'slave' : 'master'
                 peer.host = text(host || info.host, 200) || peer.host
                 peer.port = Number(port || info.port) || peer.port
                 peer.scheme = scheme || info.scheme || peer.scheme
                 peer.baseUrl = baseUrl || info.baseUrl || peer.baseUrl
+            }
+            else if (peer.secret && (source === 'lan' || source === 'scan')) {
+                peer.name = text(info.name, 80) || peer.name
+                peer.role = info.role === 'slave' ? 'slave' : 'master'
+                peer.host = text(host || info.host, 200) || peer.host
+                peer.port = Number(port || info.port) || peer.port
+                peer.scheme = scheme || info.scheme || peer.scheme
+                peer.baseUrl = baseUrl || info.baseUrl || peer.baseUrl
+                peer.candidateBaseUrl = ''
+            }
+            else if (source === 'gossip' && peer.secret && baseUrl && baseUrl !== peer.baseUrl) {
+                peer.candidateBaseUrl = baseUrl
+                peer.candidateAt = lastSeen
             }
             else if (!peer.baseUrl) {
                 peer.baseUrl = baseUrl || info.baseUrl || ''
@@ -837,7 +872,9 @@ exports.init = async function init(api) {
                 peer.source = 'manual'
             else if (!peer.source)
                 peer.source = source
-            peer.lastSeen = lastSeen
+            peer.lastSeen = Math.max(Number(peer.lastSeen) || 0, lastSeen)
+            if (direct)
+                peer.lastContact = lastSeen
         }
         if (!peer.baseUrl && peer.host && peer.port)
             peer.baseUrl = peer.scheme + '://' + peer.host + ':' + peer.port
@@ -1577,6 +1614,13 @@ exports.init = async function init(api) {
             const port = Number(part)
             if (Number.isInteger(port) && port > 0 && port <= 65535) ports.add(port)
         }
+        // A peer that moves to another AP may now be on a new host but keeps
+        // its port. Include known peer ports so the subnet scan can find it
+        // even when scanPorts only lists 80.
+        for (const peer of peers.values()) {
+            const port = Number(peer?.port)
+            if (Number.isInteger(port) && port > 0 && port <= 65535) ports.add(port)
+        }
         return [...ports]
     }
 
@@ -1677,6 +1721,75 @@ exports.init = async function init(api) {
             return peer
         }
         catch { return null }
+    }
+
+    async function probePeerPresence(peer) {
+        if (!peer?.secret || !peerBaseUrl(peer))
+            return false
+        const candidateUrl = text(peer.candidateBaseUrl, 500).replace(/\/+$/, '')
+        const tryUrl = async (baseUrl, signed) => {
+            if (!baseUrl) return false
+            const info = await fetchPeerInfo(baseUrl, 3500)
+            if (info?.id !== peer.id) return false
+            if (signed) {
+                let url
+                try { url = new URL(baseUrl) }
+                catch { return false }
+                const candidate = {
+                    ...peer,
+                    host: url.hostname,
+                    port: Number(url.port) || (url.protocol === 'https:' ? 443 : 80),
+                    scheme: url.protocol === 'https:' ? 'https' : 'http',
+                    baseUrl,
+                }
+                const proof = await peerJson(candidate, API_PREFIX + '_crossover_stat', {
+                    body: { path: '/' },
+                    user: serviceUsername(),
+                    timeout: 5000,
+                }).catch(() => null)
+                if (!proof?.ok) return false
+            }
+            peer.lastContact = now()
+            peer.lastSeen = now()
+            peer.name = text(info.name, 80) || peer.name
+            peer.role = info.role === 'slave' ? 'slave' : 'master'
+            if (signed) {
+                let url
+                try { url = new URL(baseUrl) }
+                catch { return true }
+                peer.host = url.hostname
+                peer.port = Number(url.port) || (url.protocol === 'https:' ? 443 : 80)
+                peer.scheme = url.protocol === 'https:' ? 'https' : 'http'
+                peer.baseUrl = baseUrl
+                peer.candidateBaseUrl = ''
+            }
+            persistPeers()
+            notifyAdmins({ type: 'peers' })
+            return true
+        }
+        try {
+            if (await tryUrl(peerBaseUrl(peer), false))
+                return true
+        }
+        catch {}
+        if (candidateUrl && candidateUrl !== peerBaseUrl(peer)) {
+            try {
+                return await tryUrl(candidateUrl, true)
+            }
+            catch {}
+        }
+        return false
+    }
+
+    function presenceTick() {
+        if (role() === 'slave')
+            return
+        for (const peer of peers.values()) {
+            if (!peer.secret || !peer.baseUrl) continue
+            if (now() - (peer.lastProbe || 0) < 60_000) continue
+            peer.lastProbe = now()
+            void probePeerPresence(peer).catch(() => {})
+        }
     }
 
     async function scanNow() {
@@ -1944,9 +2057,27 @@ exports.init = async function init(api) {
             }
             // SafeMove's forced-cross path has an edge case with zero-byte
             // files; native HFS move/copy handles those reliably.
-            const result = sourceStat?.isFile() && sourceStat.size === 0
-                ? await nativeLocalMove([sourceUri], destUri, kind, account)
-                : await safeMoveLocal([sourceUri], destUri, kind, account)
+            let result
+            try {
+                result = sourceStat?.isFile() && sourceStat.size === 0
+                    ? await nativeLocalMove([sourceUri], destUri, kind, account)
+                    : await safeMoveLocal([sourceUri], destUri, kind, account)
+            }
+            catch (error) {
+                // HFS cannot copy a folder natively (copy_files calls fs.copyFile).
+                // If that is the only reason the native fallback failed, publish the
+                // staged folder directly: the staged tree is disposable, so moving
+                // it into place is safe and keeps the user's source untouched.
+                if (!isFolder || kind !== 'copy' || !/\(HTTP (EPERM|EISDIR)\)|EPERM|EISDIR/i.test(String(error?.message || error)))
+                    throw error
+                await publishStagedFolder(sourceNode.source, finalPath, sourceStat)
+                result = { errors: [] }
+            }
+            if (isFolder && kind === 'copy' && !result?.safemove?.queued?.length
+                && Array.isArray(result?.errors) && result.errors.some(Boolean)) {
+                await publishStagedFolder(sourceNode.source, finalPath, sourceStat)
+                result = { errors: [] }
+            }
             if (job) {
                 if (result?.safemove)
                     job.finalizer = result.safemove.queued?.length ? 'SafeMove' : 'SafeMove (native fallback)'
@@ -2007,6 +2138,34 @@ exports.init = async function init(api) {
         }
         catch (error) {
             throw new Error('Local move/copy failed: ' + (error?.message || error))
+        }
+    }
+
+    // HFS copy_files cannot copy a folder, but a CrossOver stage is a disposable
+    // copy: moving it into place is both safe and atomic on the same volume.
+    async function publishStagedFolder(sourcePath, destPath, stat) {
+        try {
+            await renameStagedFolder(sourcePath, destPath)
+        }
+        catch (error) {
+            if (error?.code !== 'EXDEV') throw error
+            await fsp.cp(sourcePath, destPath, { recursive: true, errorOnExist: true, force: false })
+            await engine.removePath(sourcePath)
+        }
+        if (stat?.isDirectory())
+            await fsp.utimes(destPath, stat.atime, stat.mtime).catch(() => {})
+    }
+
+    async function renameStagedFolder(from, to) {
+        for (let attempt = 0; ; attempt++) {
+            try {
+                return await fsp.rename(from, to)
+            }
+            catch (error) {
+                if (attempt >= 4 || !['EPERM', 'EACCES', 'EBUSY'].includes(error?.code))
+                    throw error
+                await new Promise(resolve => setTimeout(resolve, 100 * (attempt + 1)))
+            }
         }
     }
 
@@ -2176,7 +2335,9 @@ exports.init = async function init(api) {
         job.startedAt = now()
         notifyJob(job)
         try {
-            if (job.direction === 'push')
+            if (job.relay)
+                await runRelayJob(job)
+            else if (job.direction === 'push')
                 await runPushJob(job)
             else
                 await runPullJob(job)
@@ -2314,6 +2475,287 @@ exports.init = async function init(api) {
         }
         queueJob(job)
         return { ok: true, job: publicJob(job) }
+    }
+
+    async function startRelayJob({ user, sourcePeerId, targetPeerId, items, destPath, kind, clipId }) {
+        const sourcePeer = getPeer(sourcePeerId)
+        const targetPeer = getPeer(targetPeerId)
+        if (!sourcePeer?.secret || !targetPeer?.secret)
+            return { ok: false, reason: 'unpaired', error: 'Both servers must be paired' }
+        if (role() === 'slave')
+            return { ok: false, reason: 'slave' }
+        if (!canOpenPeer(targetPeer))
+            return { ok: false, reason: 'forbidden', error: 'This server cannot send to that peer' }
+        const account = getAccount(user)
+        if (!account)
+            return { ok: false, reason: 'auth' }
+        const dest = protocol.sanitizeRemotePath(destPath)
+        if (!dest)
+            return { ok: false, reason: 'path', error: 'Invalid destination path' }
+        if (!Array.isArray(items) || !items.length)
+            return { ok: false, reason: 'items', error: 'Clipboard is empty' }
+        const stageId = randomId(12)
+        const preparedItems = []
+        for (const item of items.slice(0, Number(api.getConfig('clipboardMaxItems') || MAX_CLIP_ITEMS))) {
+            const sourcePath = protocol.sanitizeRemotePath(item?.path)
+            if (!sourcePath) continue
+            const name = safeDestinationName(item?.name || path.posix.basename(sourcePath.replace(/\/$/, '')))
+            const stat = await remoteStat(sourcePeer, sourcePath, user).catch(() => null)
+            if (!stat)
+                return { ok: false, reason: 'missing', error: 'Source item is no longer available: ' + sourcePath }
+            const prepared = await peerJson(targetPeer, API_PREFIX + '_crossover_prepare', {
+                body: { destPath: dest, name, isFolder: Boolean(stat.isFolder), stageId },
+                user,
+            }).catch(error => ({ ok: false, error: String(error?.message || error) }))
+            if (!prepared?.ok)
+                return { ok: false, reason: prepared?.reason || 'prepare', error: prepared?.error || 'Destination refused the transfer' }
+            if (prepared.skip)
+                continue
+            preparedItems.push({
+                sourcePath,
+                sourceName: name,
+                finalName: prepared.name || name,
+                isFolder: Boolean(stat.isFolder),
+                size: Number(stat.size) || 0,
+            })
+        }
+        if (!preparedItems.length)
+            return { ok: false, reason: 'skip', error: 'Destination already exists (skip policy)' }
+        const job = {
+            id: randomId(12),
+            direction: 'push',
+            kind: kind === 'cut' ? 'cut' : 'copy',
+            relay: true,
+            sourcePeerId: sourcePeer.id,
+            sourcePeerName: sourcePeer.name,
+            peerId: targetPeer.id,
+            peerName: targetPeer.name,
+            user,
+            status: 'queued',
+            createdAt: now(),
+            destPath: dest,
+            stageId,
+            relayItems: preparedItems,
+            clipId: clipId || null,
+            files: 0,
+            filesDone: 0,
+            bytes: preparedItems.reduce((sum, item) => sum + (item.isFolder ? 0 : item.size), 0),
+            bytesDone: 0,
+            verify: api.getConfig('verifyMode'),
+            speedMeter: new engine.SpeedMeter(),
+        }
+        queueJob(job)
+        return { ok: true, job: publicJob(job) }
+    }
+
+    async function relaySourceTree(peer, remotePath, relative, user, signal) {
+        const tree = { dirs: [], files: [], bytes: 0 }
+        const walk = async (remote, rel) => {
+            engine.checkAbort(signal)
+            const stat = await remoteStat(peer, remote, user)
+            if (stat.isFolder) {
+                const entries = await remoteList(peer, remote, user)
+                for (const entry of entries) {
+                    engine.checkAbort(signal)
+                    const name = protocol.sanitizeName(entry.name)
+                    if (!name) continue
+                    const childRemote = (remote.endsWith('/') ? remote : remote + '/') + entry.name
+                    const childRel = rel ? rel + '/' + name : name
+                    if (entry.isFolder) {
+                        tree.dirs.push({ rel: childRel })
+                        await walk(childRemote, childRel)
+                    }
+                    else {
+                        tree.files.push({ remote: childRemote, rel: childRel, size: Number(entry.size) || 0 })
+                        tree.bytes += Number(entry.size) || 0
+                    }
+                }
+            }
+        }
+        await walk(remotePath, relative)
+        return tree
+    }
+
+    function relayTreeSignature(tree) {
+        return JSON.stringify({
+            dirs: (tree.dirs || []).map(dir => dir.rel).sort(),
+            files: (tree.files || []).map(file => [file.rel, file.size]).sort(),
+        })
+    }
+
+    async function runRelayJob(job) {
+        const sourcePeer = getPeer(job.sourcePeerId)
+        const targetPeer = getPeer(job.peerId)
+        if (!sourcePeer?.secret || !targetPeer?.secret)
+            throw new Error('a relay peer is no longer paired')
+        const controller = jobController(job)
+        const tempRoot = path.join(os.tmpdir(), 'crossover-relay-' + job.id)
+        await engine.ensureDir(tempRoot)
+        job.speedMeter = new engine.SpeedMeter()
+        const sourceChecks = []
+        try {
+            for (const item of job.relayItems || []) {
+                await checkJob(job)
+                const relTop = item.finalName
+                if (item.isFolder) {
+                    job.current = relTop
+                    notifyJob(job)
+                    const tree = await relaySourceTree(sourcePeer, item.sourcePath, relTop, job.user, controller.signal)
+                    sourceChecks.push({ item, folder: true, signature: relayTreeSignature(tree) })
+                    job.files += tree.files.length
+                    job.bytes += tree.bytes
+                    await peerJson(targetPeer, API_PREFIX + '_crossover_mkdir', {
+                        body: { destPath: job.destPath, stageId: job.stageId, rel: relTop },
+                        user: job.user,
+                    })
+                    for (const dir of tree.dirs) {
+                        await checkJob(job)
+                        await peerJson(targetPeer, API_PREFIX + '_crossover_mkdir', {
+                            body: { destPath: job.destPath, stageId: job.stageId, rel: relTop + '/' + dir.rel },
+                            user: job.user,
+                        })
+                    }
+                    for (const file of tree.files) {
+                        await checkJob(job)
+                        job.current = relTop + '/' + file.rel
+                        notifyJob(job)
+                        const local = engine.safeJoin(tempRoot, relTop + '/' + file.rel)
+                        const download = await peerDownload(sourcePeer, file.remote, 0, { user: job.user, signal: controller.signal })
+                        if (download.status !== 200)
+                            throw new Error('source download failed (' + download.status + ')')
+                        const copied = await engine.appendStreamToFile(download.response, local, {
+                            offset: 0,
+                            hash: api.getConfig('verifyMode') === 'sha256',
+                            limit: file.size,
+                            signal: controller.signal,
+                        })
+                        try { download.request.destroy() } catch {}
+                        if (copied.size !== file.size)
+                            throw new Error('source size changed: ' + file.remote)
+                        const stat = await engine.statSafe(local)
+                        const response = await peerUpload(targetPeer, {
+                            destPath: job.destPath,
+                            stageId: job.stageId,
+                            rel: relTop + '/' + file.rel,
+                            size: copied.size,
+                            offset: 0,
+                            mtime: stat?.mtimeMs || Date.now(),
+                            mode: stat?.mode || 0,
+                            sha256: copied.sha256,
+                            jobId: job.id,
+                            file: file.rel,
+                            user: job.user,
+                        }, local, { signal: controller.signal, bytesPerSecond: speedBytesPerSecond() })
+                        if (!response?.ok)
+                            throw new Error(response?.error || 'relay upload failed')
+                        job.bytesDone += copied.size
+                        job.filesDone += 1
+                        job.speedMeter.add(copied.size, now())
+                        job.speed = job.speedMeter.bytesPerSecond
+                        notifyJob(job)
+                    }
+                }
+                else {
+                    job.current = relTop
+                    notifyJob(job)
+                    const sourceStat = await remoteStat(sourcePeer, item.sourcePath, job.user)
+                    sourceChecks.push({ item, folder: false, size: Number(sourceStat.size) || 0, mtime: Number(sourceStat.mtime) || 0 })
+                    const local = engine.safeJoin(tempRoot, relTop)
+                    const download = await peerDownload(sourcePeer, item.sourcePath, 0, { user: job.user, signal: controller.signal })
+                    if (download.status !== 200)
+                        throw new Error('source download failed (' + download.status + ')')
+                    const copied = await engine.appendStreamToFile(download.response, local, {
+                        offset: 0,
+                        hash: api.getConfig('verifyMode') === 'sha256',
+                        limit: item.size,
+                        signal: controller.signal,
+                    })
+                    try { download.request.destroy() } catch {}
+                    if (copied.size !== item.size)
+                        throw new Error('source size changed: ' + item.sourcePath)
+                    const stat = await engine.statSafe(local)
+                    const response = await peerUpload(targetPeer, {
+                        destPath: job.destPath,
+                        stageId: job.stageId,
+                        rel: relTop,
+                        size: copied.size,
+                        offset: 0,
+                        mtime: stat?.mtimeMs || Date.now(),
+                        mode: stat?.mode || 0,
+                        sha256: copied.sha256,
+                        jobId: job.id,
+                        file: relTop,
+                        user: job.user,
+                    }, local, { signal: controller.signal, bytesPerSecond: speedBytesPerSecond() })
+                    if (!response?.ok)
+                        throw new Error(response?.error || 'relay upload failed')
+                    job.files += 1
+                    job.bytesDone += copied.size
+                    job.filesDone += 1
+                    job.speedMeter.add(copied.size, now())
+                    job.speed = job.speedMeter.bytesPerSecond
+                    notifyJob(job)
+                }
+            }
+            job.status = 'finalizing'
+            job.current = 'SafeMove: publishing'
+            notifyJob(job)
+            const finalized = await peerJson(targetPeer, API_PREFIX + '_crossover_finalize', {
+                body: {
+                    destPath: job.destPath,
+                    stageId: job.stageId,
+                    kind: job.kind,
+                    items: (job.relayItems || []).map(item => ({
+                        stageName: item.finalName,
+                        finalName: item.finalName,
+                        isFolder: item.isFolder,
+                        size: item.size,
+                    })),
+                },
+                user: job.user,
+                timeout: 0,
+            })
+            if (!finalized?.ok)
+                throw new Error(finalized?.error || 'SafeMove could not publish the destination')
+            if (job.kind === 'cut') {
+                job.current = 'Deleting source'
+                notifyJob(job)
+                for (const sourceCheck of sourceChecks) {
+                    await checkJob(job)
+                    const item = sourceCheck.item
+                    if (sourceCheck.folder) {
+                        const current = await relaySourceTree(sourcePeer, item.sourcePath, item.finalName, job.user, controller.signal)
+                        if (relayTreeSignature(current) !== sourceCheck.signature)
+                            throw new Error('source changed during the relay; the source was not deleted')
+                    }
+                    else {
+                        const current = await remoteStat(sourcePeer, item.sourcePath, job.user)
+                        if ((Number(current.size) || 0) !== sourceCheck.size
+                            || (Number(current.mtime) || 0) !== sourceCheck.mtime)
+                            throw new Error('source changed during the relay; the source was not deleted')
+                    }
+                    await peerJson(sourcePeer, API_PREFIX + '_crossover_delete', {
+                        body: { path: item.sourcePath, recursive: item.isFolder },
+                        user: job.user,
+                    })
+                }
+            }
+            if (job.clipId) {
+                await peerJson(sourcePeer, API_PREFIX + '_crossover_consumeClip', {
+                    body: { clipId: job.clipId },
+                    user: job.user,
+                }).catch(() => {})
+                clearRemoteClipForUser(job.user, job.clipId)
+            }
+            job.status = 'done'
+            job.endedAt = now()
+            job.speed = 0
+            persistJobs()
+            notifyJob(job)
+        }
+        finally {
+            await engine.removePath(tempRoot).catch(() => {})
+        }
     }
 
     function treeSignature(tree) {
@@ -2601,6 +3043,20 @@ exports.init = async function init(api) {
         return { ok: true }
     }
 
+    function peerMountTarget(uri) {
+        const raw = String(uri || '').split('?')[0]
+        const segments = raw.split('/').filter(Boolean)
+        const alias = decodeURIComponent(segments.shift() || '')
+        const peerId = peerMounts.get(alias)
+        if (!peerId) return null
+        const remotePath = '/' + segments.map(decodeURIComponent).join('/')
+        return {
+            peerId,
+            alias,
+            remotePath: remotePath === '/' ? '/' : remotePath.replace(/\/+$/, '') + '/',
+        }
+    }
+
     async function moveMountedApi(params, ctx) {
         if (!isAdminCtx(ctx) || role() === 'slave')
             return { ok: false, reason: 'forbidden' }
@@ -2615,13 +3071,19 @@ exports.init = async function init(api) {
         if (!paths.length)
             return { ok: false, reason: 'empty' }
         const from = []
+        const relayItems = []
+        let sourcePeerId = ''
         for (const rawUri of paths) {
             const raw = String(rawUri || '').split('?')[0]
             const segments = raw.split('/').filter(Boolean)
             const alias = decodeURIComponent(segments.shift() || '')
             const peerId = peerMounts.get(alias)
-            if (peerId !== targetPeerId)
-                return { ok: false, reason: 'mount', error: 'Moving between two different peer mounts is not supported' }
+            if (!peerId)
+                return { ok: false, reason: 'mount', error: 'Not a mounted peer path: ' + rawUri }
+            if (!sourcePeerId)
+                sourcePeerId = peerId
+            else if (sourcePeerId !== peerId)
+                return { ok: false, reason: 'mount', error: 'Select items from one peer at a time' }
             const localPath = path.resolve(mountPeerDir(peerId), ...segments.map(decodeURIComponent))
             let meta = mountMeta.get(localPath)
             if (!meta) {
@@ -2632,6 +3094,18 @@ exports.init = async function init(api) {
             if (!meta)
                 return { ok: false, reason: 'missing', error: 'Remote item is no longer available: ' + rawUri }
             from.push(meta.remotePath)
+            relayItems.push({ path: meta.remotePath, name: meta.name, isFolder: meta.isFolder, size: meta.size })
+        }
+        if (sourcePeerId && sourcePeerId !== targetPeerId) {
+            const kind = params?.kind === 'copy' ? 'copy' : 'cut'
+            return startRelayJob({
+                user: effectiveUser(ctx),
+                sourcePeerId,
+                targetPeerId,
+                items: relayItems,
+                destPath: remoteTarget,
+                kind,
+            })
         }
         const peer = getPeer(targetPeerId)
         if (!peer?.secret)
@@ -4037,7 +4511,7 @@ exports.init = async function init(api) {
             return sendHtml(ctx, 404, 'Server not found', '<p>This server is no longer known to CrossOver.</p><p><a href="/">Back</a></p>')
         if (!peer.secret)
             return sendHtml(ctx, 409, 'Server not paired', '<p><strong>' + escapeHtml(peer.name) + '</strong> is discovered but not paired yet.</p>'
-                + '<p>Open <strong>Admin → Plugins → Installed → CROSSOVER</strong> to pair it with an administrator account, or configure the same cluster key on both servers.</p><p><a href="/">Back</a></p>')
+                + '<p>Open <strong>Admin 鈫?Plugins 鈫?Installed 鈫?CROSSOVER</strong> to pair it with an administrator account, or configure the same cluster key on both servers.</p><p><a href="/">Back</a></p>')
         if (!canOpenPeer(peer))
             return sendHtml(ctx, 403, 'Server is not available', '<p>This slave server belongs to another master.</p><p><a href="/">Back</a></p>')
         const targetPath = '/' + parts.map(encodeURIComponent).join('/') + (parts.length ? '/' : '')
@@ -4260,6 +4734,32 @@ exports.init = async function init(api) {
         const clip = remoteClipForUser(username)
         if (!clip)
             return { ok: false, reason: 'empty', error: 'No remote clipboard' }
+        const targetMount = peerMountTarget(params?.to)
+        if (targetMount) {
+            // The destination is already a peer folder on this server (for
+            // example /DataBase -> another master). Do not stage into the
+            // local mirror: relay through this server and publish on the
+            // final peer, so a two-hop paste cannot lose the source.
+            const result = await startRelayJob({
+                user: username,
+                sourcePeerId: clip.from,
+                targetPeerId: targetMount.peerId,
+                items: clip.items,
+                destPath: targetMount.remotePath,
+                kind: clip.kind,
+                clipId: clip.id,
+            })
+            if (result?.ok) {
+                clearRemoteClipForUser(username, clip.id)
+                const sourcePeer = getPeer(clip.from)
+                if (sourcePeer?.secret)
+                    void peerJson(sourcePeer, API_PREFIX + '_crossover_consumeClip', {
+                        body: { clipId: clip.id },
+                        user: username,
+                    }).catch(() => {})
+            }
+            return result
+        }
         const result = await startPullJob({
             user: username,
             peerId: clip.from,
@@ -4544,7 +5044,26 @@ exports.init = async function init(api) {
     // Timers and lifecycle
     // ---------------------------------------------------------------------
 
+    function presenceWatch() {
+        if (role() === 'slave') return
+        let changed = false
+        for (const peer of peers.values()) {
+            const online = peerOnline(peer)
+            if (peer._online === undefined)
+                peer._online = online
+            else if (peer._online !== online) {
+                peer._online = online
+                changed = true
+            }
+        }
+        if (changed) {
+            void refreshPeerMounts()
+            notifyAdmins({ type: 'peers' })
+        }
+    }
+
     function tick() {
+        presenceWatch()
         if (!discovery.socket) {
             bindDiscoverySocket()
             return
@@ -4574,6 +5093,7 @@ exports.init = async function init(api) {
     }
 
     function cleanupTick() {
+        prunePeers()
         const ttl = Number(api.getConfig('clipboardTtl') || 30) * 60_000
         for (const [key, job] of mirrorJobs)
             if (job.endedAt && now() - job.endedAt > 60_000)
@@ -4603,9 +5123,11 @@ exports.init = async function init(api) {
     bindDiscoverySocket()
     api.setInterval(tick, 5000)
     api.setInterval(scanTick, 5000)
+    api.setInterval(presenceTick, 30_000)
     api.setInterval(gossipTick, 30_000)
     api.setInterval(cleanupTick, 60_000)
     api.setTimeout(() => { void scanNow() }, 2500)
+    api.setTimeout(() => presenceTick(), 4000)
 
     api.subscribeConfig(['discoveryPort'], () => {
         stopDiscoverySocket()
@@ -4651,3 +5173,8 @@ exports.init = async function init(api) {
         },
     }
 }
+
+
+
+
+
