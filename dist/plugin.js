@@ -22,7 +22,7 @@ const protocol = require('./public/lib/protocol')
 const engine = require('./public/lib/transfer')
 
 const PLUGIN_ID = 'CrossOver'
-const PLUGIN_VERSION = '7.9'
+const PLUGIN_VERSION = '8.0'
 const API_PREFIX = '/~/api/'
 const PEER_PREFIX = '/~/crossover/peer/'
 const GO_PREFIX = '/~/crossover/go/'
@@ -122,7 +122,7 @@ const DEFAULT_DISCOVERY_PORT = 39271
 const MULTICAST_ADDRESS = '239.255.77.77'
 
 exports.description = "Cross-server file management for HFS 3: private-LAN auto-pairing, native peer folders, clipboard cut/copy/paste via Clipboard-Sync, and staged transfers published by SafeMove."
-exports.version = '7.9'
+exports.version = '8.0'
 exports.apiRequired = 13.73
 exports.versionRequired = "3.4.2"
 exports.repo = "hugo529100/hfs-CrossOver"
