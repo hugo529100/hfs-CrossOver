@@ -27,6 +27,7 @@
         remoteRetryTimer: 0,
         cancelledClipIds: new Map(),
         conflictPrompt: null,
+        reloadedJobs: new Set(),
     }
 
     function emit() {
@@ -113,6 +114,15 @@
         }
     }
 
+    function reloadAfterDone(job) {
+        if (!job?.id || job.status !== 'done' || store.reloadedJobs.has(job.id))
+            return
+        store.reloadedJobs.add(job.id)
+        if (store.reloadedJobs.size > 200)
+            store.reloadedJobs.delete(store.reloadedJobs.values().next().value)
+        setTimeout(() => { try { HFS.reloadList() } catch {} }, 120)
+    }
+
     function applyState(data) {
         const previous = store.data
         store.data = data
@@ -120,8 +130,9 @@
             subscribe(data.channel)
         if (previous?.jobs && data.jobs) {
             const before = new Map(previous.jobs.map(job => [job.id, job.status]))
-            if (data.jobs.some(job => job.direction === 'pull' && job.status === 'done' && before.get(job.id) !== 'done'))
-                setTimeout(() => { try { HFS.reloadList() } catch {} }, 120)
+            for (const job of data.jobs)
+                if (job.status === 'done' && before.get(job.id) !== 'done')
+                    reloadAfterDone(job)
         }
         const peerSignature = (data.peers || []).map(peer => [peer.id, peer.name, peer.role, peer.paired, peer.online, peer.masterId].join(':')).join('|')
         if (peerSignature !== store.lastPeerSignature) {
@@ -164,8 +175,8 @@
             if (payload.job.status === 'failed' && payload.job.error
                 && (!payload.job.endedAt || Date.now() - payload.job.endedAt < 15_000))
                 toast('Cross-server transfer failed: ' + payload.job.error, 'error')
-            if (payload.job.status === 'done' && payload.job.direction === 'pull')
-                setTimeout(() => { try { HFS.reloadList() } catch {} }, 120)
+            if (payload.job.status === 'done')
+                reloadAfterDone(payload.job)
             emit()
             schedule(120)
             return
@@ -1055,7 +1066,7 @@
                 return true
             if (job.status === 'done' && job.endedAt && now - job.endedAt < 3500)
                 return true
-            return job.status === 'failed' && job.endedAt && now - job.endedAt < 8000
+            return job.status === 'failed' && job.endedAt && now - job.endedAt < 60_000
         })
         const prompt = storeData.conflictPrompt
         if (!visible.length && !prompt) return null
@@ -1138,6 +1149,20 @@
                     className: 'sm-btn sm-stop',
                     onClick: () => {
                         void customRestCall('crossover_jobAction', { id: job.id, action: 'abort' }).then(() => refresh())
+                    },
+                }, 'Abort') : null,
+                !active && job.status === 'failed' ? h('button', {
+                    type: 'button',
+                    className: 'sm-btn',
+                    onClick: () => {
+                        void customRestCall('crossover_jobAction', { id: job.id, action: 'retry' }).then(() => refresh())
+                    },
+                }, 'Retry') : null,
+                !active && job.status === 'failed' ? h('button', {
+                    type: 'button',
+                    className: 'sm-btn sm-stop',
+                    onClick: () => {
+                        void customRestCall('crossover_jobAction', { id: job.id, action: 'remove' }).then(() => refresh())
                     },
                 }, 'Abort') : null,
                 ]),

@@ -22,7 +22,7 @@ const protocol = require('./public/lib/protocol')
 const engine = require('./public/lib/transfer')
 
 const PLUGIN_ID = 'CrossOver'
-const PLUGIN_VERSION = '7.4'
+const PLUGIN_VERSION = '7.9'
 const API_PREFIX = '/~/api/'
 const PEER_PREFIX = '/~/crossover/peer/'
 const GO_PREFIX = '/~/crossover/go/'
@@ -122,14 +122,19 @@ const DEFAULT_DISCOVERY_PORT = 39271
 const MULTICAST_ADDRESS = '239.255.77.77'
 
 exports.description = "Cross-server file management for HFS 3: private-LAN auto-pairing, native peer folders, clipboard cut/copy/paste via Clipboard-Sync, and staged transfers published by SafeMove."
-exports.version = '7.4'
+exports.version = '7.9'
 exports.apiRequired = 13.73
 exports.versionRequired = "3.4.2"
 exports.repo = "hugo529100/hfs-CrossOver"
 exports.frontend_js = "main.js"
 exports.frontend_css = "style.css"
 exports.changelog = [
-    { "version": 7.4, "message": "Accept to all now updates only active jobs instead of replaying old failed/done job notifications (fixes toast flood). Old finished jobs are pruned after 10 minutes, and failed-job toasts ignore stale job records." },
+    { "version": 7.9, "message": "Both source and destination browser pages now reload their file list once when a transfer completes, using the job's peer mirror notification. Repeated done notifications for the same job no longer reload twice." },
+    { "version": 7.8, "message": "Progress bars flex-grow to fill remaining horizontal space." },
+    { "version": 7.7, "message": "Made the header progress row more compact horizontally." },
+    { "version": 7.6, "message": "Added Retry+Abort for failed transfers and automatic duplicate-identity repair." },
+    { "version": 7.5, "message": "Added Retry for failed transfers and kept staging files for resume." },
+    { "version": 7.4, "message": "Accept to all updates only active jobs and avoids stale failed-job toast floods." },
     { "version": 7.3, "message": "Aligned all header-panel controls to the right." },
     { "version": 7.2, "message": "Replaced the Destination exists popup with an inline header-panel row." },
     { "version": 7.1, "message": "Conflicts are now preflighted before starting: pull/push/relay APIs return a conflict list without creating a job." },
@@ -1561,6 +1566,7 @@ exports.init = async function init(api) {
         startedAt: 0,
         scanTimer: null,
         duplicateIdentity: null,
+        autoRepairAt: 0,
     }
 
     function udpPort() {
@@ -1793,6 +1799,21 @@ exports.init = async function init(api) {
         }
         discovery.lastError = 'Duplicate server identity at ' + host
         notifyAdmins({ type: 'peers' })
+        // Two servers must never share an identity. The server with the
+        // lexicographically smaller base URL repairs itself, so only one side
+        // regenerates and the mesh can re-pair without a regeneration loop.
+        const own = selfBaseUrl().replace(/\/+$/, '').toLowerCase()
+        const other = String(discovery.duplicateIdentity.baseUrl || '').replace(/\/+$/, '').toLowerCase()
+        if (!discovery.autoRepairAt && activeJobs.size === 0 && own < other) {
+            discovery.autoRepairAt = now()
+            setTimeout(() => {
+                if (discovery.autoRepairAt && activeJobs.size === 0) {
+                    regenerateIdentityNow().catch(error => {
+                        discovery.lastError = 'Identity auto-repair failed: ' + String(error?.message || error)
+                    })
+                }
+            }, 1500).unref?.()
+        }
     }
 
     async function probeHost(host, port, scheme) {
@@ -2511,7 +2532,8 @@ exports.init = async function init(api) {
             }
         }
         catch (error) {
-            await cancelJobStage(job).catch(() => {})
+            if (job.aborted)
+                await cancelJobStage(job).catch(() => {})
             throw error
         }
     }
@@ -3738,6 +3760,9 @@ exports.init = async function init(api) {
         const stat = await remoteStat(peer, remotePath, job.user)
         if (stat.isFolder) throw new Error('expected a file: ' + remotePath)
         const size = Number(stat.size) || 0
+        const completed = await engine.statSafe(localPath).catch(() => null)
+        if (completed?.isFile() && completed.size === size)
+            return { size, path: localPath }
         const partPath = localPath + (setting('partSuffix') || '.crossover-part')
         let offset = 0
         const partStat = await engine.statSafe(partPath)
@@ -4969,8 +4994,7 @@ exports.init = async function init(api) {
         return configResponse()
     }
 
-    async function regenerateIdentityApi(_params, ctx) {
-        if (!isAdminCtx(ctx)) return { ok: false, reason: 'forbidden' }
+    async function regenerateIdentityNow() {
         const oldId = selfId
         const next = {
             id: crypto.randomUUID(),
@@ -5000,6 +5024,7 @@ exports.init = async function init(api) {
         persistPeers()
         persistClips()
         discovery.duplicateIdentity = null
+        discovery.autoRepairAt = 0
         await refreshPeerMounts()
         notifyAdmins({ type: 'peers' })
         log('server identity regenerated', String(oldId).slice(0, 8), '->', selfId.slice(0, 8))
@@ -5010,6 +5035,11 @@ exports.init = async function init(api) {
             applied: true,
             message: 'New server identity is active now: ' + selfId + '. Old peer pairings, jobs and remote clipboards were cleared. Pair both sides again.',
         }
+    }
+
+    async function regenerateIdentityApi(_params, ctx) {
+        if (!isAdminCtx(ctx)) return { ok: false, reason: 'forbidden' }
+        return regenerateIdentityNow()
     }
 
     async function saveConfigApi(params, ctx) {
@@ -5062,7 +5092,7 @@ exports.init = async function init(api) {
             return { ok: false, reason: 'slave' }
         const clip = remoteClipForUser(username)
         if (!clip)
-            return { ok: false, reason: 'empty', error: 'No remote clipboard' }
+            return { ok: false, reason: 'empty', error: 'No remote clipboard. The clipboard closes when a transfer starts; use Retry on the failed job, or Cut/Copy again.' }
         const targetMount = peerMountTarget(params?.to)
         if (targetMount) {
             // The destination is already a peer folder on this server (for
@@ -5233,6 +5263,23 @@ exports.init = async function init(api) {
             if (job.status === 'paused')
                 resumeJob(job)
         }
+        else if (action === 'retry') {
+            if (!['failed', 'aborted', 'interrupted'].includes(job.status))
+                return { ok: false, reason: 'not-retryable' }
+            job.status = 'queued'
+            job.error = ''
+            job.aborted = false
+            job.paused = false
+            job.endedAt = 0
+            job.startedAt = 0
+            job.speed = 0
+            job.current = ''
+            job.finalizer = ''
+            job.retryCount = (job.retryCount || 0) + 1
+            queueJob(job)
+            notifyAdmins({ type: 'peers' })
+            return { ok: true, retry: true }
+        }
         else if (action === 'conflict') {
             const value = text(params?.conflict, 20)
             if (!['overwrite', 'rename', 'skip'].includes(value))
@@ -5264,6 +5311,7 @@ exports.init = async function init(api) {
         }
         else if (action === 'remove') {
             if (activeJobs.has(job.id)) abortJob(job)
+            await cancelJobStage(job).catch(() => {})
             jobs.delete(job.id)
         }
         persistJobs()
