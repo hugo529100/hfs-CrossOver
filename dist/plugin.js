@@ -22,7 +22,7 @@ const protocol = require('./public/lib/protocol')
 const engine = require('./public/lib/transfer')
 
 const PLUGIN_ID = 'CrossOver'
-const PLUGIN_VERSION = '8.0'
+const PLUGIN_VERSION = '8.1'
 const API_PREFIX = '/~/api/'
 const PEER_PREFIX = '/~/crossover/peer/'
 const GO_PREFIX = '/~/crossover/go/'
@@ -122,13 +122,14 @@ const DEFAULT_DISCOVERY_PORT = 39271
 const MULTICAST_ADDRESS = '239.255.77.77'
 
 exports.description = "Cross-server file management for HFS 3: private-LAN auto-pairing, native peer folders, clipboard cut/copy/paste via Clipboard-Sync, and staged transfers published by SafeMove."
-exports.version = '8.0'
+exports.version = 8.1
 exports.apiRequired = 13.73
 exports.versionRequired = "3.4.2"
 exports.repo = "hugo529100/hfs-CrossOver"
 exports.frontend_js = "main.js"
 exports.frontend_css = "style.css"
 exports.changelog = [
+    { "version": 8.1, "message": "exports.version is now a numeric literal: HFS requires a number, not a string, so update detection can parse the version correctly." },
     { "version": 7.9, "message": "Both source and destination browser pages now reload their file list once when a transfer completes, using the job's peer mirror notification. Repeated done notifications for the same job no longer reload twice." },
     { "version": 7.8, "message": "Progress bars flex-grow to fill remaining horizontal space." },
     { "version": 7.7, "message": "Made the header progress row more compact horizontally." },
@@ -356,7 +357,7 @@ exports.init = async function init(api) {
         httpsReady: false,
         lastError: '',
     }
-    const unsuitableInterface = /^(lo\d*|loopback.*|docker.*|bridge.*|br-.*|veth.*|virbr.*|vbox.*|vmnet.*|vnic.*|utun\d*|tun\d*|tap\d*|wg\d*|tailscale.*|zt.*|awdl.*|llw.*|anpi.*)$|vpn|virtual|hyper-v|wsl|hamachi|zerotier/i
+    const unsuitableInterface = /^(lo\d*|loopback.*|docker.*|bridge.*|br-.*|veth.*|virbr.*|vbox.*|vmnet.*|vnic.*|utun\d*|tun\d*|tap\d*|wg\d*|tailscale.*|zt.*|awdl.*|llw.*|anpi.*|rmnet.*|ccmni.*|pdp\d*|seth.*|dummy\d*|p2p\d*|clat\d*|sit\d*|ip6tnl\d*|gre\d*|ifb\d*)$|vpn|virtual|hyper-v|wsl|hamachi|zerotier/i
 
     function localAddresses() {
         const result = []
@@ -786,10 +787,10 @@ exports.init = async function init(api) {
         }
         else {
             const direct = source !== 'gossip'
-            // A paired peer may move to a new LAN address after changing APs.
-            // Only direct LAN/scan observations may move the trusted endpoint;
-            // gossip is a hint and is validated separately.
-            if (!peer.secret && direct) {
+            // A paired peer may move to a new LAN address or port after changing APs, and
+            // phones often move from :80 to :8080. Direct LAN/scan observations are
+            // authoritative for the endpoint; gossip never moves a paired peer.
+            if (!peer.secret || direct) {
                 peer.name = text(info.name, 80) || peer.name
                 peer.role = info.role === 'slave' ? 'slave' : 'master'
                 peer.host = text(host || info.host, 200) || peer.host

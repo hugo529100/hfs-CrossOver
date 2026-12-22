@@ -149,6 +149,12 @@ async function renameRetry(from, to) {
             return
         }
         catch (error) {
+            // Android/FUSE: staging may be on a different filesystem than the destination
+            if (error?.code === 'EXDEV') {
+                await fsp.cp(from, to, { recursive: true, force: true })
+                await fsp.rm(from, { recursive: true, force: true })
+                return
+            }
             last = error
             if (!['EPERM', 'EBUSY', 'EACCES', 'EEXIST'].includes(error?.code))
                 throw error
